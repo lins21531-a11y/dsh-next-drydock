@@ -1,0 +1,9 @@
+{
+  "name": "dsh-next-drydock-source",
+  "private": true,
+  "scripts": {
+    "build": "node tools/build.mjs build",
+    "test": "node tools/build.mjs test",
+    "sync:check": "node tools/build.mjs check"
+  }
+}

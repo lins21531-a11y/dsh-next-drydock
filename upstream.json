@@ -1,0 +1,9 @@
+{
+  "repo": "nonentity303/dsh-drydock",
+  "ref": "v1.1.7",
+  "commit": "3210a43a1b6d898a2b948a62e84d8ba1eb170ac6",
+  "patches": [
+    "0001-desktop-runtime.patch",
+    "0002-next-readonly.patch"
+  ]
+}
