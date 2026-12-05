@@ -1,0 +1,40 @@
+{
+  "name": "dsh-next-drydock",
+  "version": "0.1.0",
+  "description": "Read-only diagnostics for DSH NEXT, a community port of dsh-drydock; not affiliated with DeepSeek",
+  "license": "MIT",
+  "type": "module",
+  "main": "lib/desktop-entry.mjs",
+  "bin": {
+    "dsh-next-drydock-doctor": "bin/drydock-doctor.mjs"
+  },
+  "exports": {
+    ".": "./lib/desktop-entry.mjs",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "bin",
+    "lib",
+    "compat",
+    "schema",
+    "cordis.patch.yml",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "dependencies": {
+    "yaml": "^2.9.1"
+  },
+  "upstream": "dsh-drydock@1.1.7",
+  "dsh": {
+    "pluginManager": {
+      "group": "plugin-management"
+    },
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}
