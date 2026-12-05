@@ -1,0 +1,566 @@
+diff --git a/bin/drydock-doctor.mjs b/bin/drydock-doctor.mjs
+index dc2dcb5..0615c7b 100644
+--- a/bin/drydock-doctor.mjs
++++ b/bin/drydock-doctor.mjs
+@@ -28,7 +28,7 @@ import { existsSync, realpathSync, writeFileSync } from "node:fs";
+ import { homedir } from "node:os";
+ import { basename, join, resolve, sep } from "node:path";
+ import { fileURLToPath } from "node:url";
+-import { collectDiagnostics, defaultResourcesDirs, renderReport, SCHEMA } from "../lib/diagnostics.mjs";
++import { collectDiagnostics, defaultResourcesDirs, discoverDesktopInstalls, renderReport, SCHEMA } from "../lib/diagnostics.mjs";
+ import { hostProfilePath, readHostProfile, resolveHostForm } from "../lib/host-profile.mjs";
+ import { auditModules } from "../lib/host-registry.mjs";
+ import { describeHost, formatHostLine } from "../lib/host-descriptor.mjs";
+@@ -59,7 +59,7 @@ const HELP_TEXT = `dsh-drydock 离线只读诊断报告（drydock-doctor）
+   · profile 清单：package.json、cordis.patch.yml（大小/BOM/是否空 patch/条目数）、
+     lock、.open-boot.pid、drydock 侧车 plugin-manager.json、.dsh-market/state.json
+   · 桌面 profile 状态：是否初始化、lock 内容（截断 200 字符）、dsh.profile.bundles
+-  · 桌面宿主：安装目录 resources/app.asar/dsh/desktop-runtime.json 的 release
++  · 桌面宿主：安装目录 resources/app.asar 内的 desktop-runtime.json 的 release
+     （version / hostProtocolVersion / nodeVersion / pnpmVersion，只读前部、不整读 4.7 MB）、
+     resources/runtime/versions.json、桌面自带 CLI（不是 npm 的 dsh）
+   · 官方恢复痕迹检测（空 patch + cordis.patch.yml.bak-<时间戳> → 建议"恢复后自愈"）
+@@ -268,13 +268,13 @@ function sanitizeDescriptor(descriptor) {
+  * 宿主描述段（T1，只读）：`describeHost()` 是纯查询视图，不写首启画像、不改能力表、不接管社区客户端。
+  * `--home` 已给时把 `DSH_HOME` 注入探测（与报告其它段落同一个 home 口径），绝不写任何文件。
+  */
+-function collectHostDescriptor({ dshHome, resolveBase = null }) {
++function collectHostDescriptor({ dshHome, resolveBase = null, resourcesDirs }) {
+ 	const home = typeof dshHome === "string" && dshHome !== "" ? dshHome : null;
+ 	const env = home === null ? process.env : { ...process.env, DSH_HOME: home };
+ 	try {
+ 		// resolveBase 显式给 profile 目录：内核版本的同源兜底只从「这个 profile」的依赖树解析，
+ 		// 不用 process.cwd()（否则从别的 DSH 检出目录启动时可能读到另一份 app-boot）。
+-		const options = typeof resolveBase === "string" && resolveBase !== "" ? { env, resolveBase } : { env };
++		const options = { env, resolveBase, resourcesDirs };
+ 		const descriptor = describeHost(options);
+ 		return { ok: true, line: formatHostLine(descriptor), descriptor: sanitizeDescriptor(descriptor), message: null };
+ 	} catch (error) {
+@@ -369,7 +369,7 @@ function pickInventoryProfileDir({ dshHome, requested }) {
+ function resolveRealHome({ requested }) {
+ 	if (typeof requested === "string" && requested.trim() !== "") return resolve(requested.trim());
+ 	const raw = typeof process.env.DSH_HOME === "string" ? process.env.DSH_HOME.trim() : "";
+-	return raw !== "" ? resolve(raw) : join(homedir(), ".dsh");
++	return resolve(raw || join(homedir(), ".dsh"));
+ }
+ 
+ /**
+@@ -489,16 +489,18 @@ async function main() {
+ 		}
+ 	}
+ 
++	const resourcesDirs = [...new Set([...defaultResourcesDirs({}), ...discoverDesktopInstalls({ env: process.env })])];
+ 	const diagnostics = await collectDiagnostics({
+ 		dshHome: args.home,
+ 		profile: args.profile,
+-		includeLogs: args.includeLogs
++		includeLogs: args.includeLogs,
++		resourcesDirs
+ 	});
+ 	// 注意：diagnostics 里的路径已被脱敏（`~`），不能拿去读盘；这三段用真实 home 重新解析。
+ 	const realHome = resolveRealHome({ requested: args.home });
+ 	const profileDirForSections = pickInventoryProfileDir({ dshHome: realHome, requested: args.profile });
+ 	const hostStrip = collectHostStrip({ dshHome: realHome });
+-	const hostDescriptor = collectHostDescriptor({ dshHome: realHome, resolveBase: profileDirForSections });
++	const hostDescriptor = collectHostDescriptor({ dshHome: realHome, resolveBase: profileDirForSections, resourcesDirs });
+ 	const compatGate = collectCompatGate({ descriptorSection: hostDescriptor });
+ 	const patchInventory = collectPatchInventory({ dshHome: realHome, requested: args.profile });
+ 	const text = args.json
+diff --git a/lib/desktop-runtime.mjs b/lib/desktop-runtime.mjs
+new file mode 100644
+index 0000000..dc008fb
+--- /dev/null
++++ b/lib/desktop-runtime.mjs
+@@ -0,0 +1,136 @@
++import { closeSync, fstatSync, openSync, readSync } from "node:fs";
++import { join } from "node:path";
++
++const MAX_HEADER_BYTES = 16 * 1024 * 1024;
++const INITIAL_RUNTIME_HEAD_BYTES = 16 * 1024;
++const MAX_RUNTIME_HEAD_BYTES = 128 * 1024;
++const RUNTIME_FILE = "desktop-runtime.json";
++
++function readBytes(fd, size, position) {
++	const bytes = Buffer.alloc(size);
++	let count = 0;
++	while (count < size) {
++		const received = readSync(fd, bytes, count, size - count, position + count);
++		if (received === 0) throw new Error("文件意外结束");
++		count += received;
++	}
++	return bytes;
++}
++
++function readRuntimeHead(fd, file, size, position) {
++	const initialSize = Math.min(size, INITIAL_RUNTIME_HEAD_BYTES);
++	let head = readBytes(fd, initialSize, position);
++	let release = releaseFromHead(head.toString("utf8").replace(/^\uFEFF/u, ""));
++	if (release === null && initialSize < size) {
++		const extraSize = Math.min(size, MAX_RUNTIME_HEAD_BYTES) - initialSize;
++		head = Buffer.concat([head, readBytes(fd, extraSize, position + initialSize)]);
++		release = releaseFromHead(head.toString("utf8").replace(/^\uFEFF/u, ""));
++	}
++	return { file, size, readBytes: head.length, release };
++}
++
++function readArchiveRuntime(archive) {
++	const fd = openSync(archive, "r");
++	try {
++		const stat = fstatSync(fd);
++		if (!stat.isFile()) return null;
++		const prefix = readBytes(fd, 16, 0);
++		const headerSize = prefix.readUInt32LE(4);
++		const jsonSize = prefix.readUInt32LE(12);
++		const dataStart = 8 + headerSize;
++		if (prefix.readUInt32LE(0) !== 4 || headerSize > MAX_HEADER_BYTES ||
++			jsonSize > headerSize - 8 || dataStart > stat.size) {
++			throw new Error("app.asar 归档头无效或过大");
++		}
++		const { files } = JSON.parse(readBytes(fd, jsonSize, 16).toString("utf8"));
++		let incomplete = null;
++		for (const entryName of [RUNTIME_FILE, "dsh/" + RUNTIME_FILE]) {
++			const entry = entryName === RUNTIME_FILE ? files?.[RUNTIME_FILE] : files?.dsh?.files?.[RUNTIME_FILE];
++			if (!entry || entry.unpacked === true) continue;
++			const offset = Number(entry.offset);
++			const size = entry.size;
++			if (typeof entry.offset !== "string" || !/^\d+$/.test(entry.offset) ||
++				!Number.isSafeInteger(offset) || !Number.isSafeInteger(size) ||
++				size <= 0 || offset > stat.size - dataStart - size) {
++				throw new Error("app.asar 内桌面运行时条目越界");
++			}
++			const runtime = readRuntimeHead(fd, join(archive, ...entryName.split("/")), size, dataStart + offset);
++			if (runtime.release !== null) return runtime;
++			incomplete ??= runtime;
++		}
++		return incomplete;
++	} finally {
++		closeSync(fd);
++	}
++}
++
++function readLooseRuntime(file) {
++	const fd = openSync(file, "r");
++	try {
++		const stat = fstatSync(fd);
++		if (!stat.isFile()) return null;
++		return readRuntimeHead(fd, file, stat.size, 0);
++	} finally {
++		closeSync(fd);
++	}
++}
++
++function releaseFromHead(head) {
++	// 大文件只读元数据前部，完整文件和旧版本字符串均可直接解析。
++	try {
++		return JSON.parse(head)?.release ?? null;
++	} catch {
++		// Only a complete, top-level release value can count as evidence.
++		const tokens = /"(?:[^"\\]|\\[\s\S])*"|[{}\[\],:]/gu;
++		let depth = 0;
++		let releaseStart = null;
++		for (const match of head.matchAll(tokens)) {
++			const token = match[0];
++			if (depth === 1 && token === '"release"') {
++				const value = /^\s*:\s*(\{|"(?:[^"\\]|\\[\s\S])*")/u.exec(head.slice(match.index + token.length));
++				if (value?.[1].startsWith('"')) return JSON.parse(value[1]);
++				if (value) releaseStart = match.index + token.length + value[0].length - 1;
++			}
++			if (token === "{" || token === "[") depth += 1;
++			if (token === "}" || token === "]") depth -= 1;
++			if (depth === 1 && token === "}" && releaseStart !== null) {
++				try {
++					return JSON.parse(head.slice(releaseStart, match.index + 1));
++				} catch {
++					return null;
++				}
++			}
++		}
++		return null;
++	}
++}
++
++export function readResourcesRuntime(resources) {
++	const archive = join(resources, "app.asar");
++	const candidates = [
++		[archive, readArchiveRuntime],
++		[join(archive, RUNTIME_FILE), readLooseRuntime],
++		[join(archive, "dsh", RUNTIME_FILE), readLooseRuntime],
++		[join(resources, "app.asar.unpacked", RUNTIME_FILE), readLooseRuntime],
++		[join(resources, "app.asar.unpacked", "dsh", RUNTIME_FILE), readLooseRuntime],
++		[join(resources, RUNTIME_FILE), readLooseRuntime],
++		[join(resources, "dsh", RUNTIME_FILE), readLooseRuntime]
++	];
++	let failure = null;
++	for (const [file, read] of candidates) {
++		try {
++			const result = read(file);
++			if (result === null) continue;
++			const { file: source, size, readBytes, release } = result;
++			if (typeof release === "string" || (release !== null && typeof release === "object" && !Array.isArray(release))) {
++				return { file: source, size, readBytes, release, error: null };
++			}
++			failure ??= { file: source, size, readBytes, release: null, error: "文件前部找不到可解析的 release 字段" };
++		} catch (error) {
++			if (["ENOENT", "ENOTDIR", "EISDIR"].includes(error.code)) continue;
++			const message = file === archive ? "app.asar 是打包归档，但无法读取其桌面运行时元数据" : "无法读取桌面运行时元数据";
++			failure ??= { file, size: 0, readBytes: 0, release: null, error: message };
++		}
++	}
++	return failure;
++}
+diff --git a/lib/diagnostics.mjs b/lib/diagnostics.mjs
+index d168ab9..1b74a5e 100644
+--- a/lib/diagnostics.mjs
++++ b/lib/diagnostics.mjs
+@@ -14,7 +14,7 @@
+  *   ④ 缺一项就记 `unavailable` + 中文原因，绝不抛异常、绝不静默。
+  *
+  * 数据源（官方口径，见 `apps/desktop/docs/diagnostics/README.zh.md`）：
+- *   - 桌面宿主：`<安装目录>/resources/app.asar/dsh/desktop-runtime.json` 的 `release`
++ *   - 桌面宿主：`<安装目录>/resources/app.asar/desktop-runtime.json` 的 `release`
+  *     （`version` / `hostProtocolVersion` / `nodeVersion` / `pnpmVersion`）—— 桌面壳与 dsh
+  *     版本绑定，`hostProtocolVersion` 是兼容性判断的关键字段。文件约 4.7 MB（含 2 万余条
+  *     files），**只读前部 release 字段，绝不整读**。另报 `resources/runtime/versions.json`
+@@ -41,6 +41,7 @@ import { closeSync, openSync, readFileSync, readdirSync, readSync, statSync } fr
+ import { homedir } from "node:os";
+ import { basename, dirname, join, resolve } from "node:path";
+ import { fileURLToPath } from "node:url";
++import { readResourcesRuntime } from "./desktop-runtime.mjs";
+ import { probe, readEngineLog } from "./enginectl.mjs";
+ import { DEFAULT_ENGINE_PORT, normalizePort } from "./ports.mjs";
+ 
+@@ -60,13 +61,6 @@ export const OPERATIONS_MAX_RECORDS = 100;
+ export const LOCK_TEXT_MAX = 200;
+ /** patch 文件正文片段上限（脱敏后进入报告，便于人工判断空 patch / BOM）。 */
+ const PATCH_EXCERPT_MAX = 400;
+-/**
+- * 官方桌面包内 `desktop-runtime.json` 的 release 字段只在文件前部；整份约 4.7 MB（含 2 万条 files），
+- * **绝不整读** —— 先读前 16 KiB 找 `"release"`，找不到再放宽到 128 KiB。
+- */
+-const DESKTOP_RUNTIME_HEAD_BYTES = 16 * 1024;
+-const DESKTOP_RUNTIME_HEAD_MAX_BYTES = 128 * 1024;
+-
+ const PACKAGE_JSON_PATH = fileURLToPath(new URL("../package.json", import.meta.url));
+ 
+ /** 官方崩溃报告文件名（与 `apps/desktop/src/crash-report.ts` 的 CRASH_REPORT_NAME 同口径）。 */
+@@ -431,7 +425,7 @@ function looksLikeDshDesktopInstall({ installDir, resources, stat = statSync, re
+  * 桌面版**安装目录/resources**候选（桌面宿主版本的唯一来源）。
+  *
+  * 官方事实（真包 0.2.2-rc.5 静态分析，lead 提供）：
+- *   `resources/app.asar/dsh/desktop-runtime.json` 的 `release` =
++ *   `resources/app.asar/desktop-runtime.json` 的 `release` =
+  *   `{version, hostProtocolVersion, nodeVersion, pnpmVersion}` ——
+  *   `hostProtocolVersion` 是**判断兼容性的关键字段**（桌面壳与 dsh 版本绑定）。
+  *   该文件只在安装目录里，不在 profile 里。
+@@ -463,74 +457,6 @@ export function defaultResourcesDirs({ env = process.env, homeDir = homedir(), p
+ 	return out;
+ }
+ 
+-/** 从 `text[start] === "{"` 开始做括号配平，切出一个完整的 JSON 对象（字符串内的括号不计）。 */
+-function extractJsonObject(text, start) {
+-	let depth = 0;
+-	let inString = false;
+-	let escaped = false;
+-	for (let index = start; index < text.length; index += 1) {
+-		const char = text[index];
+-		if (inString) {
+-			if (escaped) escaped = false;
+-			else if (char === "\\") escaped = true;
+-			else if (char === '"') inString = false;
+-			continue;
+-		}
+-		if (char === '"') inString = true;
+-		else if (char === "{") depth += 1;
+-		else if (char === "}") {
+-			depth -= 1;
+-			if (depth === 0) return text.slice(start, index + 1);
+-		}
+-	}
+-	return null;
+-}
+-
+-/**
+- * 只读桌面包内 `desktop-runtime.json` 的 `release` 段（**有界读取**，绝不整读 4.7 MB）。
+- * 返回 {exists, size, readBytes, release|null, error}。
+- */
+-function readDesktopRuntimeRelease(file) {
+-	const stat = statSafe(file);
+-	if (stat === null || !stat.isFile()) return { exists: false, size: 0, readBytes: 0, release: null, error: null };
+-	let head = readHead(file, DESKTOP_RUNTIME_HEAD_BYTES);
+-	if (head === null) {
+-		return { exists: true, size: stat.size, readBytes: 0, release: null, error: "读取失败（app.asar 是打包归档时，普通 Node 进程读不到内部路径；请在桌面版进程内运行诊断）" };
+-	}
+-	if (!head.includes('"release"') && stat.size > head.length) {
+-		const wider = readHead(file, DESKTOP_RUNTIME_HEAD_MAX_BYTES);
+-		if (wider !== null) head = wider;
+-	}
+-	const keyIndex = head.indexOf('"release"');
+-	if (keyIndex < 0) {
+-		return { exists: true, size: stat.size, readBytes: head.length, release: null, error: "文件前部找不到 release 字段（为了不白烧内存，没有整读整份 JSON）" };
+-	}
+-	const braceIndex = head.indexOf("{", keyIndex);
+-	const slice = braceIndex < 0 ? null : extractJsonObject(head, braceIndex);
+-	if (slice === null) {
+-		return { exists: true, size: stat.size, readBytes: head.length, release: null, error: "release 对象未落在前部读取范围内（不整读大文件）" };
+-	}
+-	let parsed;
+-	try {
+-		parsed = JSON.parse(slice);
+-	} catch {
+-		return { exists: true, size: stat.size, readBytes: head.length, release: null, error: "release 字段 JSON 解析失败（文件可能损坏）" };
+-	}
+-	return {
+-		exists: true,
+-		size: stat.size,
+-		readBytes: head.length,
+-		release: {
+-			schemaVersion: Number.isInteger(parsed?.schemaVersion) ? parsed.schemaVersion : null,
+-			version: typeof parsed?.version === "string" ? parsed.version : null,
+-			hostProtocolVersion: Number.isInteger(parsed?.hostProtocolVersion) ? parsed.hostProtocolVersion : null,
+-			nodeVersion: typeof parsed?.nodeVersion === "string" ? parsed.nodeVersion : null,
+-			pnpmVersion: typeof parsed?.pnpmVersion === "string" ? parsed.pnpmVersion : null
+-		},
+-		error: null
+-	};
+-}
+-
+ /** 桌面自带运行时版本文件 `resources/runtime/versions.json` = `{node, pnpm}`（小文件，可整读）。 */
+ function readRuntimeVersions(file) {
+ 	const json = readJsonSafe(file);
+@@ -548,34 +474,30 @@ function readRuntimeVersions(file) {
+  */
+ function collectDesktopHost({ resourcesDirs }) {
+ 	const probed = resourcesDirs.map((dir) => ({ dir, exists: isDir(dir) }));
++	let incomplete = null;
+ 	for (const { dir, exists } of probed) {
+ 		if (!exists) continue;
+-		const runtimePath = join(dir, "app.asar", "dsh", "desktop-runtime.json");
+-		const unpackedPath = join(dir, "app.asar.unpacked", "dsh", "desktop-runtime.json");
+-		const plainPath = join(dir, "dsh", "desktop-runtime.json");
+-		let runtime = readDesktopRuntimeRelease(runtimePath);
+-		let runtimeSource = runtimePath;
+-		if (!runtime.exists) {
+-			const unpacked = readDesktopRuntimeRelease(unpackedPath);
+-			if (unpacked.exists) {
+-				runtime = unpacked;
+-				runtimeSource = unpackedPath;
+-			}
+-		}
+-		if (!runtime.exists) {
+-			const plain = readDesktopRuntimeRelease(plainPath);
+-			if (plain.exists) {
+-				runtime = plain;
+-				runtimeSource = plainPath;
+-			}
++		const metadata = readResourcesRuntime(dir);
++		const runtimeSource = metadata?.file ?? null;
++		let runtime = null;
++		if (metadata !== null) {
++			const { release, size, readBytes, error } = metadata;
++			runtime = { exists: true, size, readBytes, error, release: release === null ? null : {
++				schemaVersion: Number.isInteger(release?.schemaVersion) ? release.schemaVersion : null,
++				version: typeof release === "string" ? release : typeof release?.version === "string" ? release.version : null,
++				dshVersion: typeof release?.dshVersion === "string" ? release.dshVersion : null,
++				hostProtocolVersion: Number.isInteger(release?.hostProtocolVersion) ? release.hostProtocolVersion : null,
++				nodeVersion: typeof release?.nodeVersion === "string" ? release.nodeVersion : null,
++				pnpmVersion: typeof release?.pnpmVersion === "string" ? release.pnpmVersion : null
++			} };
+ 		}
+ 		const versions = readRuntimeVersions(join(dir, "runtime", "versions.json"));
+ 		const cli = [join(dir, "runtime", "cli", "bin", "dsh.cmd"), join(dir, "runtime", "cli", "bin", "dsh")]
+ 			.filter((file) => isFile(file));
+ 		const asarStat = statSafe(join(dir, "app.asar"));
+-		const hasAnything = runtime.exists || versions !== null || cli.length > 0 || (asarStat !== null && asarStat.isFile());
++		const hasAnything = runtime !== null || versions !== null || cli.length > 0 || (asarStat !== null && asarStat.isFile());
+ 		if (!hasAnything) continue;
+-		return {
++		const candidate = {
+ 			dir,
+ 			probed,
+ 			runtime,
+@@ -584,8 +506,10 @@ function collectDesktopHost({ resourcesDirs }) {
+ 			cli,
+ 			asar: asarStat !== null && asarStat.isFile() ? { size: asarStat.size } : null
+ 		};
++		if (runtime?.release?.version?.trim()) return candidate;
++		incomplete ??= candidate;
+ 	}
+-	return { dir: null, probed, runtime: null, versions: null, cli: [], asar: null };
++	return incomplete ?? { dir: null, probed, runtime: null, versions: null, cli: [], asar: null };
+ }
+ 
+ /**
+@@ -1400,10 +1324,11 @@ export async function collectDiagnostics(opts = {}) {
+ 		if (runtime && runtime.exists && runtime.release) {
+ 			const release = runtime.release;
+ 			hostItems.push({ k: "release.version", v: release.version ?? "未知" });
++			if (release.dshVersion !== null) hostItems.push({ k: "release.dshVersion", v: release.dshVersion });
+ 			hostItems.push({
+ 				k: "release.hostProtocolVersion",
+ 				v: release.hostProtocolVersion === null ? "未知" : release.hostProtocolVersion,
+-				note: "判断兼容性的关键字段：桌面壳与 dsh 版本绑定"
++				note: "判断兼容性的关键字段（由部分桌面发行版提供）"
+ 			});
+ 			hostItems.push({ k: "release.nodeVersion", v: release.nodeVersion ?? "未知" });
+ 			hostItems.push({ k: "release.pnpmVersion", v: release.pnpmVersion ?? "未知" });
+@@ -1411,19 +1336,19 @@ export async function collectDiagnostics(opts = {}) {
+ 			hostItems.push({
+ 				k: "读取方式",
+ 				v: `只读文件前 ${bytesLabel(runtime.readBytes)}（文件共 ${bytesLabel(runtime.size)}）`,
+-				note: "desktop-runtime.json 含 2 万余条 files（约 4.7 MB），不整读，避免白烧内存"
++				note: "按上限读取 desktop-runtime.json 前部"
+ 			});
+ 			hostStatus = "ok";
+ 		} else if (runtime && runtime.exists) {
+-			hostItems.push({ k: "desktop-runtime.json", v: `存在但无法解析 release：${runtime.error}`, note: redactor.path(host.runtimeSource, "桌面宿主") ?? undefined });
++			hostItems.push({ k: "desktop-runtime.json", v: `存在但无法解析 release：${runtime.error}`, note: host.asar ? runtime.error : redactor.path(host.runtimeSource, "桌面宿主") ?? undefined });
+ 			hostStatus = "warning";
+ 			hostReason = runtime.error;
+ 			warn(`桌面宿主 release 无法解析：${runtime.error}`);
+ 		} else {
+ 			hostItems.push({
+ 				k: "desktop-runtime.json",
+-				v: "未找到（app.asar 内 dsh/desktop-runtime.json、app.asar.unpacked 或已解包的同名文件）",
+-				note: host.asar ? "app.asar 是打包归档（单个文件），普通 Node 进程读不到归档内部路径；请在桌面版进程内运行诊断，或解包后用 DSH_DESKTOP_RESOURCES_DIR 指向解包目录" : undefined
++				v: "未找到（app.asar、app.asar.unpacked 或已解包的同名文件）",
++				note: host.asar ? "app.asar 中没有可读取的桌面运行时条目" : undefined
+ 			});
+ 			hostStatus = "warning";
+ 		}
+diff --git a/lib/host-descriptor.mjs b/lib/host-descriptor.mjs
+index 97a3176..4847377 100644
+--- a/lib/host-descriptor.mjs
++++ b/lib/host-descriptor.mjs
+@@ -22,6 +22,7 @@ import * as nodeModule from "node:module";
+ import { homedir } from "node:os";
+ import { join } from "node:path";
+ import { pathToFileURL } from "node:url";
++import { readResourcesRuntime } from "./desktop-runtime.mjs";
+ import { DESKTOP_PROFILE_NAME, probeEnv, readTextStrippingBom } from "./envprobe.mjs";
+ import { HOST_FORMS, HOST_OVERRIDE_ENV, resolveDshHome } from "./host-profile.mjs";
+ 
+@@ -234,12 +235,35 @@ function recordKernel(probeResult, evidence, { resolveBase = null, fsx = null }
+  * 读官方桌面的 `desktop-runtime.json`（**桌面壳**版本的唯一事实来源）。
+  * 返回 `{ info, evidence, file }`：info 为 null 时 evidence 里必有未命中说明，调用方据此给 warning，绝不编造版本号。
+  */
+-function readDesktopRuntime({ fsx, dshHome, homeDir, env }) {
++function readDesktopRuntime({ fsx, dshHome, homeDir, env, resourcesDirs = [] }) {
+ 	const f = resolveFsx(fsx);
+ 	const safeEnv = isPlainObject(env) ? env : process.env;
+ 	const home = firstString(dshHome) ?? resolveDshHome({ env: safeEnv, homeDir });
+ 	const file = join(home, "profiles", DESKTOP_PROFILE_NAME, "desktop-runtime.json");
+ 	const evidence = [];
++	const candidates = new Set([firstString(safeEnv.DSH_DESKTOP_RESOURCES_DIR), firstString(process.resourcesPath), ...resourcesDirs]);
++	candidates.delete(null);
++	for (const resources of candidates) {
++		const metadata = readResourcesRuntime(resources);
++		const rawVersion = typeof metadata?.release === "string" ? metadata.release : metadata?.release?.version;
++		if (!looksLikeVersion(rawVersion)) {
++			evidence.push({
++				signal: "desktop-runtime.json",
++				matched: false,
++				message: `未能从 ${resources} 读到桌面壳版本：${metadata?.error ?? "缺少可用的 release 版本"}。`
++			});
++			continue;
++		}
++		const release = rawVersion.trim();
++		const rawKernel = metadata.release?.dshVersion;
++		const kernelVersion = looksLikeVersion(rawKernel) ? rawKernel.trim() : null;
++		evidence.push({
++			signal: "desktop-runtime.json",
++			matched: true,
++			message: `从 ${metadata.file} 读到桌面壳版本 ${release}。`
++		});
++		return { info: { release, appVersion: null, source: "desktop-runtime.json", version: release, kernelVersion, file: metadata.file, evidence }, evidence, file: metadata.file };
++	}
+ 	const read = readTextStrippingBom(f, file);
+ 	if (!read.ok) {
+ 		evidence.push({
+@@ -258,7 +282,8 @@ function readDesktopRuntime({ fsx, dshHome, homeDir, env }) {
+ 		});
+ 		return { info: null, evidence, file };
+ 	}
+-	const release = looksLikeVersion(json.release) ? json.release.trim() : null;
++	const rawRelease = isPlainObject(json.release) ? json.release.version : json.release;
++	const release = looksLikeVersion(rawRelease) ? rawRelease.trim() : null;
+ 	const appVersion = looksLikeVersion(json.appVersion) ? json.appVersion.trim() : null;
+ 	const version = release ?? appVersion;
+ 	if (version === null) {
+@@ -279,7 +304,7 @@ function readDesktopRuntime({ fsx, dshHome, homeDir, env }) {
+ }
+ 
+ /**
+- * 官方桌面壳版本（`profiles/desktop/desktop-runtime.json` 的 `release` / `appVersion`）。
++ * 官方桌面壳版本（安装资源优先，兼容旧 profile 的 release / appVersion）。
+  * 读不到返回 `null`：调用方必须自己给 `shell-version-unavailable` warning，**不许编版本**。
+  * @returns {{release: string|null, appVersion: string|null, source: string, version: string, file: string, evidence: object[]} | null}
+  */
+@@ -512,7 +537,7 @@ export function describeHost(options = {}) {
+ 
+ 	// ── ③ 官方桌面（优先级最高：只有 product=desktop-official 才允许 form=desktop） ──
+ 	if (officialDesktop) {
+-		const runtime = readDesktopRuntime({ fsx: f, dshHome, homeDir, env });
++		const runtime = readDesktopRuntime({ fsx: f, dshHome, homeDir, env, resourcesDirs: opts.resourcesDirs ?? [] });
+ 		evidence.push(...runtime.evidence);
+ 		evidence.push(...community.evidence);
+ 		if (runtime.info === null) {
+@@ -529,12 +554,20 @@ export function describeHost(options = {}) {
+ 				message: `社区客户端信号命中 ${hits.length} 项（${hits.join("、")}），但官方桌面形态优先级更高：这些信号只记录、不采用（官方优先，避免把官方桌面降级成只读社区客户端）。`
+ 			});
+ 		}
++		const packagedKernel = runtime.info?.kernelVersion;
++		if (packagedKernel) {
++			evidence.push({
++				signal: "hostVersion",
++				matched: true,
++				message: `内核版本 ${packagedKernel} 来自 ${runtime.file} 的 release.dshVersion。`
++			});
++		}
+ 		return {
+ 			schema: HOST_DESCRIPTOR_SCHEMA,
+ 			form: "desktop",
+ 			product: "desktop-official",
+ 			vendor: "deepseek",
+-			kernel: recordKernel(probeResult, evidence, { resolveBase, fsx: f }),
++			kernel: packagedKernel ? { version: packagedKernel, source: "desktop-runtime.json" } : recordKernel(probeResult, evidence, { resolveBase, fsx: f }),
+ 			shell: runtime.info === null ? null : { version: runtime.info.version, name: "DeepSeek Harness Desktop", source: runtime.info.source },
+ 			profile: profileOf(probeResult),
+ 			readOnly: false,
+diff --git a/test/test-diagnostics.mjs b/test/test-diagnostics.mjs
+index 234bc7b..4d27969 100644
+--- a/test/test-diagnostics.mjs
++++ b/test/test-diagnostics.mjs
+@@ -753,6 +753,33 @@ await check("C-29 打包态 app.asar（单个归档文件）：读不到内部
+ 	return "warning + 归档说明";
+ });
+ 
++await check("打包态 app.asar：归档根目录的 release 对象可读取", async () => {
++	const resources = join(tmpRoot, "packed-desktop", "resources");
++	mkdirSync(resources, { recursive: true });
++	const runtime = Buffer.from(JSON.stringify({ release: { version: "2.0.24-test", dshVersion: "0.2.2-rc.5" }, files: ["x".repeat(300 * 1024)] }));
++	const entries = Buffer.from(JSON.stringify({ files: { "desktop-runtime.json": { size: runtime.length, offset: "0" } } }));
++	const headerSize = 8 + Math.ceil(entries.length / 4) * 4;
++	const header = Buffer.alloc(8 + headerSize);
++	header.writeUInt32LE(4, 0);
++	header.writeUInt32LE(headerSize, 4);
++	header.writeUInt32LE(headerSize - 4, 8);
++	header.writeUInt32LE(entries.length, 12);
++	entries.copy(header, 16);
++	writeFileSync(join(resources, "app.asar"), Buffer.concat([header, runtime]));
++
++	const focused = await collect({ resourcesDirs: [resources] });
++	eq(focused.desktopHost.release?.version, "2.0.24-test", "应从 app.asar 根目录读出桌面壳版本");
++	ok(focused.desktopHost.read.readBytes < runtime.length / 2, "归档中的大文件也应有界读取");
++	const cli = runCli(["--home", fixtureHome, "--profile", "desktop", "--json"], {
++		env: { ...fixtureEnv, DSH_DESKTOP_RESOURCES_DIR: resources }
++	});
++	eq(cli.code, 0, cli.stderr);
++	const report = JSON.parse(cli.stdout);
++	eq(report.hostDescriptor.descriptor.shell?.version, "2.0.24-test", "doctor 宿主描述应读出同一版本");
++	eq(report.hostDescriptor.descriptor.kernel?.version, "0.2.2-rc.5", "桌面内核应以归档元数据为准");
++	return "doctor 与宿主描述均读出 2.0.24-test";
++});
++
+ await check("C-30 系统 dsh（npm 全局）与桌面自带运行时分开报，不混为一个", async () => {
+ 	const focused = await collect({ env: { DSH_HOME: fixtureHome, DSH_ENGINE_PORT: "6561", APPDATA: fakeAppData } });
+ 	eq(focused.environment.systemDsh.found, true, "应探测到 npm 全局的 dsh");
